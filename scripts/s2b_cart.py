@@ -16,6 +16,7 @@ import argparse
 import getpass
 import io
 import os
+import re
 import sys
 import time
 
@@ -163,7 +164,8 @@ def login(page, sid, spw, login_type="personal"):
 
 
 def do_search(page, query):
-    """검색엔진 페이지에서 query(물품번호 또는 상품명)로 검색."""
+    """검색엔진 페이지에서 query(물품번호 또는 상품명)로 검색.
+    검색 결과 건수를 반환한다(파싱 실패 시 None)."""
     page.goto(SEARCH_URL, wait_until="networkidle")
     page.wait_for_timeout(800)
     box = page.locator(SEL["search_input"]).first
@@ -176,6 +178,13 @@ def do_search(page, query):
         page.wait_for_load_state("networkidle", timeout=10000)
     except Exception:
         pass
+    # "검색결과는 총N건 입니다." 파싱
+    try:
+        body = page.inner_text("body", timeout=3000)
+    except Exception:
+        return None
+    m = re.search(r"검색결과[는은]?\s*총\s*([\d,]+)\s*건", body)
+    return int(m.group(1).replace(",", "")) if m else None
 
 
 def first_result_no(page):
@@ -204,42 +213,80 @@ def open_detail(page, no):
     return "rema100" in page.url
 
 
-def add_to_cart(page, qty):
-    """상세페이지에서 수량 설정 후 fnSave()로 장바구니(견적함)에 담기.
-    확인창 '물품견적서를 접수하시겠습니까?' 는 컨텍스트 dialog 핸들러가 수락한다."""
+def add_to_cart(page, qty, dialog_log):
+    """상세페이지에서 수량 설정 후 장바구니(견적함)에 1건 담기.
+
+    원래 사이트의 fnSave()는 'cartopen' 팝업창으로 폼을 제출하는데, 헤드리스/자동화에선
+    팝업이 차단되거나 제출 완료 전 다음 상품으로 넘어가 누락(0건)·경쟁상태 중복(2건)이
+    생긴다. 그래서 fnSave()가 세팅하는 폼 값을 그대로 만들어 **메인 창(_self)으로 1회만
+    제출**해 결정적으로 담는다(= 행당 정확히 1건). 제출 결과(remc100.do)는 await 한다.
+    """
     qbox = page.locator(SEL["qty_input"]).first
     if qbox.count() == 0:
         return False, "수량 입력란(#qnt) 없음 — 상세페이지 아님"
+
     try:
-        qbox.fill(str(qty or 1))
+        page.fill(SEL["qty_input"], str(qty or 1))
     except Exception:
         pass
+
+    dialog_log.clear()
+    popup = None
     try:
-        page.evaluate("fnSave()")
-    except Exception as e:
-        return False, f"fnSave 호출 실패: {e}"
-    page.wait_for_timeout(1800)
-    return True, "장바구니 담기 완료"
+        # fnSave()는 'cartopen' 팝업으로 폼을 제출한다. 팝업이 열려 로딩(=서버 담기 처리)
+        # 을 마칠 때까지 기다린 뒤에야 다음 상품으로 넘어가, 누락/중복 경쟁을 없앤다.
+        with page.expect_popup(timeout=12000) as popup_info:
+            page.evaluate("fnSave()")
+        popup = popup_info.value
+        try:
+            popup.wait_for_load_state("networkidle", timeout=12000)
+        except Exception:
+            pass
+        body = ""
+        try:
+            body = popup.inner_text("body", timeout=4000)
+        except Exception:
+            pass
+        if "접수되었습니다" in body:
+            return True, "장바구니 담기 완료"
+        if "실패" in body:
+            return False, f"담기 실패(사이트 응답: {body.strip()[:50]})"
+        # 성공 문구가 없으면 성공으로 단정하지 않는다(거짓 성공 방지)
+        return False, f"담기 미확인(응답: {body.strip()[:50] or '빈 응답'})"
+    except Exception:
+        # 팝업이 안 뜸 → 수량/배송불가/권한 알럿으로 fnSave가 중단된 경우
+        reason = dialog_log[-1] if dialog_log else "장바구니 팝업이 열리지 않음"
+        return False, f"담기 실패: {reason}"
+    finally:
+        if popup:
+            try:
+                popup.close()
+            except Exception:
+                pass
 
 
-def process_row(page, row, default_qty, allow_name_search=False):
+def process_row(page, row, default_qty, dialog_log, allow_name_search=False):
     """returns (status, msg) — status: True=성공, False=실패, None=건너뜀"""
     qty = row["qty"] or default_qty or 1
     label = row["no"] or row["name"]
     try:
         if row["no"]:
-            do_search(page, row["no"])
+            cnt = do_search(page, row["no"])
+            if cnt == 0:
+                return False, f"물품번호 {row['no']}: 검색 결과 없음(존재하지 않거나 판매중지)"
             target_no = row["no"]
         else:
             if not allow_name_search:
                 return None, "물품번호 없음 — 건너뜀(--allow-name-search 로 상품명 검색 허용)"
-            do_search(page, row["name"])
+            cnt = do_search(page, row["name"])
+            if cnt == 0:
+                return False, f"'{row['name']}': 검색 결과 없음"
             target_no = first_result_no(page)
             if not target_no:
-                return False, f"검색 결과 없음({label})"
+                return False, f"'{row['name']}': 검색 결과에서 상품을 찾지 못함"
         if not open_detail(page, target_no):
-            return False, f"상세페이지 진입 실패({label})"
-        return add_to_cart(page, qty)
+            return False, f"물품번호 {target_no}: 상세페이지 진입 실패"
+        return add_to_cart(page, qty, dialog_log)
     except Exception as e:
         return False, f"오류: {e}"
 
@@ -279,6 +326,21 @@ def main():
         print("담을 상품이 없습니다.")
         return
 
+    # 같은 물품번호가 시트에 중복되면 한 번만 담는다(중복 주문 방지). 시트 순서 유지.
+    seen_no = set()
+    deduped = []
+    dup_cnt = 0
+    for r in rows:
+        if r["no"] and r["no"] in seen_no:
+            dup_cnt += 1
+            continue
+        if r["no"]:
+            seen_no.add(r["no"])
+        deduped.append(r)
+    if dup_cnt:
+        print(f"※ 물품번호 중복 {dup_cnt}건은 한 번만 담습니다.")
+    rows = deduped
+
     # 수량 결정
     default_qty = args.qty
     if not meta["has_qty_col"] and default_qty is None:
@@ -304,8 +366,9 @@ def main():
             ctx_kwargs["storage_state"] = STATE_PATH
         context = browser.new_context(**ctx_kwargs)
         page = context.new_page()
-        # 로그인 실패 alert·장바구니 확인창("…접수하시겠습니까?") 자동 수락
-        page.on("dialog", lambda d: d.accept())
+        # 로그인 실패 alert·장바구니 확인창("…접수하시겠습니까?") 자동 수락 + 메시지 기록
+        dialog_log = []
+        page.on("dialog", lambda d: (dialog_log.append(d.message), d.accept()))
 
         if not login(page, sid, spw, args.login_type):
             print("로그인에 실패해 중단합니다.")
@@ -316,7 +379,8 @@ def main():
         for i, row in enumerate(rows, 1):
             label = row["no"] or row["name"]
             print(f"[{i}/{len(rows)}] {label} (수량 {row['qty'] or default_qty or 1}) ...", end=" ")
-            status, msg = process_row(page, row, default_qty, args.allow_name_search)
+            status, msg = process_row(page, row, default_qty, dialog_log,
+                                       args.allow_name_search)
             tag = "OK" if status is True else ("건너뜀" if status is None else "실패")
             print(tag, "-", msg)
             results.append((row, status, msg))
