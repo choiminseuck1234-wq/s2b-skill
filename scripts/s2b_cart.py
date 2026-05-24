@@ -266,12 +266,242 @@ def add_to_cart(page, qty, dialog_log):
                 pass
 
 
-def process_row(page, row, default_qty, dialog_log, allow_name_search=False):
-    """returns (status, msg) — status: True=성공, False=실패, None=건너뜀"""
+def cart_line_nos(page):
+    """장바구니(견적서 접수 목록) 각 줄의 물품번호(15자리) 리스트(중복 포함).
+    제품 줄 체크박스(value에 rc_estimate_code 포함)의 행에서 물품번호를 뽑는다."""
+    try:
+        page.goto(CART_URL, wait_until="networkidle")
+        page.wait_for_timeout(2000)
+        nos = page.eval_on_selector_all(
+            "input[type=checkbox]",
+            r"""els=>els.filter(e=>/rc_estimate_code/.test(e.value||''))
+                 .map(e=>{var tr=e.closest('tr'); if(!tr) return null;
+                          var m=(tr.innerHTML.match(/\d{15}/)||[null])[0]; return m;})
+                 .filter(Boolean)""")
+        return nos
+    except Exception:
+        return []
+
+
+def cart_existing_nos(page):
+    """현재 장바구니에 담긴 물품번호(15자리) 집합. 중복 방지 기준."""
+    return set(cart_line_nos(page))
+
+
+def cart_rows_with_values(page):
+    """장바구니 각 줄의 (물품번호, 체크박스 value=JSON 문자열) 쌍 리스트.
+    cart_delete_extras 에서 삭제 대상 식별/체크에 사용."""
+    try:
+        page.goto(CART_URL, wait_until="networkidle")
+        page.wait_for_timeout(2000)
+        return page.eval_on_selector_all(
+            "input[type=checkbox]",
+            r"""els=>els.filter(e=>/rc_estimate_code/.test(e.value||''))
+                 .map(e=>{var tr=e.closest('tr'); if(!tr) return null;
+                          var m=(tr.innerHTML.match(/\d{15}/)||[null])[0];
+                          return m ? {no:m, value:e.value} : null;})
+                 .filter(Boolean)""")
+    except Exception:
+        return []
+
+
+def cart_delete_extras(page, rows):
+    """시트 기대치보다 많이 담긴 항목(=중복 추가분)만 삭제. 보수적 정리.
+    - 시트에 없는 장바구니 항목은 건드리지 않는다.
+    - 같은 물품번호 줄이 기대치+N 이면 끝쪽 N건(가장 최근 추가분)을 삭제.
+    estimateSelDelete() 를 사용해 사이트의 검증/확인창을 그대로 거친다.
+    return: (삭제 시도 건수, {물품번호: 삭제 건수})"""
+    from collections import Counter, defaultdict
+    expected = Counter(r["no"] for r in rows if r["no"])
+    if not expected:
+        return 0, {}
+    cart_rows = cart_rows_with_values(page)
+    groups = defaultdict(list)
+    for r in cart_rows:
+        groups[r["no"]].append(r["value"])
+    to_delete_values, breakdown = [], {}
+    for no, vals in groups.items():
+        exp = expected.get(no, 0)
+        if exp > 0 and len(vals) > exp:
+            extras = len(vals) - exp
+            to_delete_values.extend(vals[-extras:])  # 끝(=최근 추가)부터
+            breakdown[no] = extras
+    if not to_delete_values:
+        return 0, {}
+    # 모든 체크 해제 후 삭제 대상만 체크
+    page.evaluate(
+        r"""(targets)=>{
+              var set = new Set(targets);
+              document.querySelectorAll("input[type=checkbox]").forEach(e=>{
+                if(/rc_estimate_code/.test(e.value||'')) e.checked = set.has(e.value);
+              });
+            }""", to_delete_values)
+    try:
+        page.evaluate("estimateSelDelete()")
+    except Exception as e:
+        return 0, {"_error": str(e)}
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    page.wait_for_timeout(2500)
+    return len(to_delete_values), breakdown
+
+
+def _print_reconcile(rows, cart_counter):
+    """시트 ↔ 장바구니 대조 결과를 표로 출력. (over: 시트보다 많이 담긴 종 수)
+    return: (ok, missing, over, under) 종 수"""
+    from collections import Counter
+    expected = Counter(r["no"] for r in rows if r["no"])
+    order, seen, name_of = [], set(), {}
+    for r in rows:
+        if r["no"]:
+            name_of.setdefault(r["no"], r["name"])
+            if r["no"] not in seen:
+                seen.add(r["no"]); order.append(r["no"])
+    ok = missing = over = under = 0
+    for no in order:
+        exp, got = expected[no], cart_counter.get(no, 0)
+        name = (name_of.get(no) or "")[:24]
+        if got == 0:
+            mark, missing = "✗ 장바구니에 없음", missing + 1
+        elif got == exp:
+            mark, ok = (f"✓ 일치({got}건)", ok + 1)
+        elif got > exp:
+            mark, over = (f"⚠ 시트보다 많이 담김(시트 {exp}건 / 장바구니 {got}건)", over + 1)
+        else:
+            mark, under = (f"⚠ 시트보다 적게 담김(시트 {exp}건 / 장바구니 {got}건)", under + 1)
+        print(f"  [{no}] {name} → {mark}")
+    extra = [n for n in cart_counter if n not in expected]
+    print(f"\n  결과: 일치 {ok}종 / 누락 {missing}종 / 초과 {over}종 / 부족 {under}종")
+    if extra:
+        print(f"  (참고) 시트에 없는 장바구니 물품번호 {len(extra)}건: {extra[:10]}")
+    return ok, missing, over, under
+
+
+def reconcile_sheet_cart(page, rows, auto_dedupe=True):
+    """담은 뒤 장바구니를 다시 읽어 시트와 대조해 출력.
+    auto_dedupe=True 일 때 시트보다 많이 담긴 항목(=중복 추가분)을 자동 삭제하고 재검증한다.
+    시트에 없는 기존 장바구니 항목은 보존."""
+    from collections import Counter
+    print("\n" + "=" * 50)
+    print("📋 최종 확인 — 시트 ↔ 장바구니 대조")
+    cart = Counter(cart_line_nos(page))
+    _, _, over, _ = _print_reconcile(rows, cart)
+
+    if not auto_dedupe or over == 0:
+        if over and not auto_dedupe:
+            print("  ※ 시트보다 많이 담긴 항목은 '견적서 접수 목록'에서 삭제로 정리하세요.")
+        return
+
+    print(f"\n🧹 중복 자동 정리 — {over}종이 시트 기대치 초과. 초과분만 삭제 시도...")
+    deleted, breakdown = cart_delete_extras(page, rows)
+    if "_error" in breakdown:
+        print(f"  ✗ 삭제 호출 실패: {breakdown['_error']}")
+        return
+    if deleted == 0:
+        print("  (실제 삭제할 줄을 찾지 못함)")
+        return
+    print(f"  삭제 시도: 총 {deleted}건 — " +
+          ", ".join(f"{k}×{v}" for k, v in breakdown.items() if k != "_error"))
+
+    print("\n📋 재확인 — 삭제 후 시트 ↔ 장바구니 대조")
+    cart2 = Counter(cart_line_nos(page))
+    _, _, over2, _ = _print_reconcile(rows, cart2)
+    if over2 == 0:
+        print("  ✓ 시트 기대치와 일치하도록 정리됨.")
+    else:
+        print(f"  ⚠ {over2}종이 여전히 초과 — 사이트에서 차단되었거나(에듀파인 연계 등) "
+              "수동 확인 필요.")
+
+
+def merge_duplicate_rows(rows):
+    """시트 내 동일 물품번호 행을 1줄로 통합(수량 합산).
+    - 물품번호 없는 행(예: '배송비')은 통합하지 않고 그대로 보존.
+    - return: (merged_rows, merged_groups)
+        merged_groups = {물품번호: [원본 행번호들]} — 통합이 일어난 항목만 포함."""
+    from collections import OrderedDict
+
+    def _add_qty(a, b):
+        if a is None and b is None:
+            return None
+        return (a or 0) + (b or 0)
+
+    by_no = OrderedDict()   # 물품번호 → 통합된 row dict (입력 순서 보존)
+    other = []              # 물품번호 없는 행
+    groups = {}             # 물품번호 → [원본 행번호]
+    for r in rows:
+        if not r["no"]:
+            other.append(r)
+            continue
+        no = r["no"]
+        groups.setdefault(no, []).append(r["row"])
+        if no in by_no:
+            by_no[no]["qty"] = _add_qty(by_no[no]["qty"], r["qty"])
+        else:
+            by_no[no] = dict(r)
+    merged_only = {no: src for no, src in groups.items() if len(src) > 1}
+    return list(by_no.values()) + other, merged_only
+
+
+def final_duplicate_check(page, rows):
+    """모든 처리(자동 정리 포함)가 끝난 뒤 장바구니를 다시 읽어 시트와 1:1 대조하는
+    **명시적 최종 검증**. 중복 추가(시트 기대치 초과)와 누락을 분리해 PASS/FAIL을 찍는다.
+    auto_dedupe 가 실패해도 여기서 확실히 드러나도록 하기 위한 마지막 가드.
+    return: True=통과(중복·누락 없음) / False=실패."""
+    from collections import Counter
+    print("\n" + "=" * 50)
+    print("🔍 최종 검증 — 중복 추가 / 누락 오류 확인")
+    cart = Counter(cart_line_nos(page))
+    expected = Counter(r["no"] for r in rows if r["no"])
+    name_of = {}
+    for r in rows:
+        if r["no"]:
+            name_of.setdefault(r["no"], r["name"])
+
+    if not expected:
+        print("  (시트에 물품번호가 없어 검증할 대상이 없습니다.)")
+        return True
+
+    duplicates = {no: (exp, cart.get(no, 0)) for no, exp in expected.items()
+                  if cart.get(no, 0) > exp}
+    missing = {no: (exp, cart.get(no, 0)) for no, exp in expected.items()
+               if cart.get(no, 0) < exp}
+
+    if not duplicates and not missing:
+        total = sum(expected.values())
+        print(f"  ✅ 통과 — 시트 {total}건이 장바구니에 정확히 반영됨 "
+              f"(중복 추가 / 누락 없음).")
+        return True
+
+    if duplicates:
+        total_extras = sum(got - exp for exp, got in duplicates.values())
+        print(f"  ❌ 중복 추가 감지 — {len(duplicates)}종 / 총 {total_extras}건 초과:")
+        for no, (exp, got) in duplicates.items():
+            nm = (name_of.get(no) or "")[:30]
+            print(f"     [{no}] {nm}  →  시트 {exp}건 / 장바구니 {got}건 "
+                  f"(초과 {got - exp}건)")
+        print("     ※ S2B '견적서 접수 목록'에서 초과분을 직접 삭제하거나, "
+              "장바구니를 비우고 --skip-existing 으로 재실행하세요.")
+    if missing:
+        total_short = sum(exp - got for exp, got in missing.values())
+        print(f"  ⚠️ 누락 감지 — {len(missing)}종 / 총 {total_short}건 부족:")
+        for no, (exp, got) in missing.items():
+            nm = (name_of.get(no) or "")[:30]
+            print(f"     [{no}] {nm}  →  시트 {exp}건 / 장바구니 {got}건")
+    return False
+
+
+def process_row(page, row, default_qty, dialog_log, existing_nos,
+                allow_name_search=False, skip_existing=False):
+    """returns (status, msg) — status: True=성공, False=실패, None=건너뜀
+    skip_existing=True 일 때만 existing_nos(이미 담긴 물품번호)를 건너뛴다.
+    기본(False)은 시트 내용을 그대로 반영(중복 행도 담음)."""
     qty = row["qty"] or default_qty or 1
-    label = row["no"] or row["name"]
     try:
         if row["no"]:
+            if skip_existing and row["no"] in existing_nos:
+                return None, f"이미 장바구니에 있음 — 건너뜀(--skip-existing). 물품번호 {row['no']}"
             cnt = do_search(page, row["no"])
             if cnt == 0:
                 return False, f"물품번호 {row['no']}: 검색 결과 없음(존재하지 않거나 판매중지)"
@@ -285,9 +515,14 @@ def process_row(page, row, default_qty, dialog_log, allow_name_search=False):
             target_no = first_result_no(page)
             if not target_no:
                 return False, f"'{row['name']}': 검색 결과에서 상품을 찾지 못함"
+            if skip_existing and target_no in existing_nos:
+                return None, f"이미 장바구니에 있음 — 건너뜀(--skip-existing). 물품번호 {target_no}"
         if not open_detail(page, target_no):
             return False, f"물품번호 {target_no}: 상세페이지 진입 실패"
-        return add_to_cart(page, qty, dialog_log)
+        status, msg = add_to_cart(page, qty, dialog_log)
+        if status is True:
+            existing_nos.add(target_no)
+        return status, msg
     except Exception as e:
         return False, f"오류: {e}"
 
@@ -305,6 +540,9 @@ def main():
     ap.add_argument("--save-login", action="store_true", help="자격증명 저장(자동 로그인)")
     ap.add_argument("--allow-name-search", action="store_true",
                     help="물품번호 없는 행도 상품명으로 검색해 첫 결과를 담음(부정확 가능, 기본 건너뜀)")
+    ap.add_argument("--skip-existing", action=argparse.BooleanOptionalAction, default=True,
+                    help="이미 장바구니에 있는 물품번호는 건너뜀 (기본 ON). "
+                         "강제로 재담기를 원하면 --no-skip-existing.")
     ap.add_argument("--headless", action="store_true", help="브라우저 숨김 실행")
     ap.add_argument("--dry-run", action="store_true", help="로그인/담기 없이 시트 파싱만")
     ap.add_argument("--start-row", type=int, default=2)
@@ -317,7 +555,18 @@ def main():
     header, rows, meta = load_rows(args.sheet, args.sheet_name, args.start_row,
                                    args.col_no, args.col_name, args.col_qty)
     print("헤더:", header)
-    print(f"총 {len(rows)}개 상품 / 수량열: {'있음' if meta['has_qty_col'] else '없음'}")
+    print(f"원본 시트: 총 {len(rows)}행 / 수량열: {'있음' if meta['has_qty_col'] else '없음'}")
+
+    # 시트 내 동일 물품번호 행 통합(수량 합산). 물품번호 없는 행은 보존.
+    rows, merged_groups = merge_duplicate_rows(rows)
+    if merged_groups:
+        print(f"\n※ 동일 물품번호 행 통합: {len(merged_groups)}종을 1줄씩으로 합산했습니다.")
+        for no, src_rows in merged_groups.items():
+            r = next((x for x in rows if x["no"] == no), None)
+            nm = (r["name"] if r else "")[:24]
+            print(f"  [{no}] {nm} — 원본 행 {','.join(str(x) for x in src_rows)} → 합 수량 {r['qty']}")
+        print(f"→ 통합 후 {len(rows)}개 항목으로 처리합니다.\n")
+
     for r in rows[:10]:
         print(f"  행{r['row']:>3}  번호={r['no']}  상품명={r['name']}  수량={r['qty']}")
     if len(rows) > 10:
@@ -326,21 +575,6 @@ def main():
     if not rows:
         print("담을 상품이 없습니다.")
         return
-
-    # 같은 물품번호가 시트에 중복되면 한 번만 담는다(중복 주문 방지). 시트 순서 유지.
-    seen_no = set()
-    deduped = []
-    dup_cnt = 0
-    for r in rows:
-        if r["no"] and r["no"] in seen_no:
-            dup_cnt += 1
-            continue
-        if r["no"]:
-            seen_no.add(r["no"])
-        deduped.append(r)
-    if dup_cnt:
-        print(f"※ 물품번호 중복 {dup_cnt}건은 한 번만 담습니다.")
-    rows = deduped
 
     # 수량 결정
     default_qty = args.qty
@@ -377,15 +611,26 @@ def main():
             sys.exit(1)
         context.storage_state(path=STATE_PATH)
 
+        # --skip-existing 일 때만 시작 전 장바구니 물품번호를 기준으로 건너뜀
+        existing_nos = cart_existing_nos(page) if args.skip_existing else set()
+        if args.skip_existing and existing_nos:
+            print(f"※ --skip-existing: 장바구니에 이미 {len(existing_nos)}개 물품이 있어 건너뜁니다.")
+
         for i, row in enumerate(rows, 1):
             label = row["no"] or row["name"]
             print(f"[{i}/{len(rows)}] {label} (수량 {row['qty'] or default_qty or 1}) ...", end=" ")
             status, msg = process_row(page, row, default_qty, dialog_log,
-                                       args.allow_name_search)
+                                       existing_nos, args.allow_name_search,
+                                       args.skip_existing)
             tag = "OK" if status is True else ("건너뜀" if status is None else "실패")
             print(tag, "-", msg)
             results.append((row, status, msg))
 
+        context.storage_state(path=STATE_PATH)
+        # 최종 확인: 장바구니를 다시 읽어 시트와 1:1 대조 (auto-dedupe 포함)
+        reconcile_sheet_cart(page, rows)
+        # 최종 검증(가드): 자동 정리 후에도 중복/누락이 남아있는지 명시적으로 판정
+        verification_passed = final_duplicate_check(page, rows)
         context.storage_state(path=STATE_PATH)
         browser.close()
 
@@ -403,6 +648,10 @@ def main():
         for row, _, msg in skip:
             print(f"  행{row['row']}  {row['name']}  → {msg}")
     print("S2B 장바구니(견적서 접수 목록)에서 결과를 확인하세요.")
+
+    if not verification_passed:
+        print("\n❌ 최종 검증 실패 — 위 '🔍 최종 검증' 블록의 중복/누락 내역을 확인하세요.")
+        sys.exit(2)
 
 
 if __name__ == "__main__":

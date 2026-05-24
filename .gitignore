@@ -6,3 +6,5 @@ __pycache__/
 storage_state.json
 *.csv
 *.xlsx
+# 1회성 디버그/덤프 스크립트(자격증명 평문 포함될 수 있음)
+scripts/_dump_*.py
