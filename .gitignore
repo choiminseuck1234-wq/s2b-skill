@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.log
+# 로그인 세션·로컬 상태 (절대 커밋 금지)
+.s2b/
+storage_state.json
+*.csv
+*.xlsx
